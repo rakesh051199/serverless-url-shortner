@@ -3,128 +3,164 @@ import * as apiGateway from "aws-cdk-lib/aws-apigateway";
 import { Construct } from "constructs";
 import * as lambdaNodeJs from "aws-cdk-lib/aws-lambda-nodejs";
 import * as lambda from "aws-cdk-lib/aws-lambda";
-import * as docdb from "aws-cdk-lib/aws-docdb";
+import * as dynamoDB from "aws-cdk-lib/aws-dynamodb";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 
 export default class BackendStack extends cdk.Stack {
-    constructor(scope: Construct, id: string, props?: cdk.StackProps) {
-        super(scope, id, props);
+  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+    super(scope, id, props);
 
-        const { cluster, vpc, securityGroup } = this.createDocumentDBCluster();
-        const createShortUrl = this.createLambda(
-            vpc,
-            securityGroup,
-            "createShortUrl",
-            "create-short-url",
-            {
-                MONGODB_URI: cluster.clusterEndpoint.socketAddress,
-                MONGODB_USERNAME: "docdbmaster",
-                MONGO_DB_PASSWORD: "rakesh@12345",
-                BASE_URL: "https://short.ly",
-            },
-        );
-        const redirectUrl = this.createLambda(
-            vpc,
-            securityGroup,
-            "redirectUrl",
-            "redirect-url",
-            {},
-        );
-        const api = this.createApiGateway(createShortUrl, redirectUrl);
+    const vpc = ec2.Vpc.fromLookup(this, "serverless-vpc", {
+      vpcId: "vpc-03a0376d9b831da0d",
+    });
+    const securityGroup = new ec2.SecurityGroup(
+      this,
+      "RedirectLambdaSecurityGroup",
+      {
+        vpc,
+        allowAllOutbound: true,
+        description: "Security group for Lambda functions",
+      },
+    );
 
-        new cdk.CfnOutput(this, "ApiEndpoint", {
-            value: api.url ?? "Something went wrong with the deploy",
-            description: "The URL of the API Gateway endpoint",
-            exportName: "ApiEndpoint",
-        });
-        new cdk.CfnOutput(this, "DocumentDBClusterEndpoint", {
-            value: cluster.clusterEndpoint.hostname,
-            description: "The endpoint of the DocumentDB cluster",
-            exportName: "DocumentDBClusterEndpoint",
-        });
-    }
+    const urlMappingsTable = this.createDynamoDB();
+    const createShortUrl = this.createLambda(
+      "createShortUrl",
+      "create-short-url",
+      {
+        URLS_TABLE: urlMappingsTable.tableName,
+        BASE_URL: "https://k39sqba458.execute-api.us-west-2.amazonaws.com/prod",
+      },
+    );
+    const redirectUrl = this.createLambda(
+      "redirectUrl",
+      "redirect-url",
+      {
+        URLS_TABLE: urlMappingsTable.tableName,
+        BASE_URL: "https://k39sqba458.execute-api.us-west-2.amazonaws.com/prod",
+      },
+      vpc,
+      securityGroup,
+    );
+    const tokenAuthorizerLambda = this.createLambda(
+      "tokenAuthorizer",
+      "jwt-authorizer",
+      {
+        JWT_SECRET: "my-temp-auth-key",
+      },
+    );
+    const userManagementLambda = this.createLambda(
+      "userManagement",
+      "user-management",
+      {
+        URLS_TABLE: urlMappingsTable.tableName,
+        JWT_SECRET: "my-temp-auth-key",
+      },
+    );
+    urlMappingsTable.grantReadWriteData(createShortUrl);
+    urlMappingsTable.grantReadData(redirectUrl);
+    urlMappingsTable.grantReadWriteData(userManagementLambda);
+    const api = this.createApiGateway(
+      createShortUrl,
+      redirectUrl,
+      tokenAuthorizerLambda,
+      userManagementLambda,
+    );
 
-    private createLambda(
-        vpc: ec2.IVpc,
-        securityGroup: ec2.ISecurityGroup,
-        name: string,
-        handler: string,
-        environment?: { [key: string]: string },
-    ) {
-        return new lambdaNodeJs.NodejsFunction(this, name, {
-            runtime: lambda.Runtime.NODEJS_22_X,
-            entry: `services/backend/handlers/${handler}.ts`,
-            handler: "handler",
-            vpc,
-            securityGroups: [securityGroup],
-            vpcSubnets: {
-                subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
-            },
-            environment,
-        });
-    }
+    new cdk.CfnOutput(this, "ApiEndpoint", {
+      value: api.url ?? "Something went wrong with the deploy",
+      description: "The URL of the API Gateway endpoint",
+      exportName: "ApiEndpoint",
+    });
+  }
 
-    private createApiGateway(
-        createShortUrl: lambda.IFunction,
-        redirectUrl: lambda.IFunction,
-    ) {
-        const api = new apiGateway.RestApi(this, "urlShortenerApi", {
-            restApiName: "URL Shortener Service",
-            description: "This service shortens URLs.",
-        });
+  private createLambda(
+    name: string,
+    handler: string,
+    environment?: { [key: string]: string },
+    vpc?: ec2.IVpc,
+    securityGroup?: ec2.ISecurityGroup,
+  ) {
+    const lambdaProps: lambdaNodeJs.NodejsFunctionProps = {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      entry: `services/backend/handlers/${handler}.ts`,
+      handler: "handler",
+      environment,
+      ...(vpc && { vpc }), // Add vpc if provided
+      ...(securityGroup && { securityGroups: [securityGroup] }), // Add securityGroups if provided
+    };
 
-        const createShortUrlIntegration = new apiGateway.LambdaIntegration(
-            createShortUrl,
-        );
-        const redirectUrlIntegration = new apiGateway.LambdaIntegration(
-            redirectUrl,
-        );
+    return new lambdaNodeJs.NodejsFunction(this, name, lambdaProps);
+  }
 
-        const shortUrlResource = api.root.addResource("shorten");
-        shortUrlResource.addMethod("POST", createShortUrlIntegration);
+  private createApiGateway(
+    createShortUrl: lambdaNodeJs.NodejsFunction,
+    redirectUrl: lambdaNodeJs.NodejsFunction,
+    tokenAuthorizerLambda: lambdaNodeJs.NodejsFunction,
+    userManagementLambda: lambdaNodeJs.NodejsFunction,
+  ) {
+    const api = new apiGateway.RestApi(this, "urlShortenerApi", {
+      restApiName: "URL Shortener Service",
+      defaultCorsPreflightOptions: {
+        allowOrigins: apiGateway.Cors.ALL_ORIGINS,
+        allowMethods: apiGateway.Cors.ALL_METHODS,
+        allowHeaders: apiGateway.Cors.DEFAULT_HEADERS,
+        statusCode: 204,
+        allowCredentials: true,
+      },
+    });
 
-        const redirectResource = api.root.addResource("{shortCode}");
-        redirectResource.addMethod("GET", redirectUrlIntegration);
-        return api;
-    }
+    const createShortUrlIntegration = new apiGateway.LambdaIntegration(
+      createShortUrl,
+    );
+    const redirectUrlIntegration = new apiGateway.LambdaIntegration(
+      redirectUrl,
+    );
+    const userManagementIntegration = new apiGateway.LambdaIntegration(
+      userManagementLambda,
+    );
 
-    private createDocumentDBCluster() {
-        const vpc = ec2.Vpc.fromLookup(this, "rk-vpc", {
-            vpcId: "vpc-03a0376d9b831da0d",
-        });
+    const tokenAuthorizer = new apiGateway.TokenAuthorizer(
+      this,
+      "TokenAuthorizer",
+      {
+        handler: tokenAuthorizerLambda,
+        identitySource: apiGateway.IdentitySource.header("Authorization"),
+        resultsCacheTtl: cdk.Duration.minutes(0),
+      },
+    );
 
-        const securityGroup = new ec2.SecurityGroup(this, "DocDBSecurityGroup", {
-            vpc,
-            description: "Allow MongoDB access",
-            allowAllOutbound: true,
-        });
+    const shortUrlResource = api.root.addResource("shorten");
+    shortUrlResource.addMethod("POST", createShortUrlIntegration, {
+      authorizer: tokenAuthorizer,
+      authorizationType: tokenAuthorizer
+        ? apiGateway.AuthorizationType.CUSTOM
+        : undefined,
+    });
 
-        securityGroup.addIngressRule(
-            ec2.Peer.anyIpv4(),
-            ec2.Port.tcp(27017),
-            "Allow MongoDB access from anywhere",
-        );
+    const redirectResource = api.root.addResource("{shortCode}");
+    redirectResource.addMethod("GET", redirectUrlIntegration);
+    const userManagementResource = api.root
+      .addResource("user")
+      .addResource("{userAction}");
+    userManagementResource.addMethod("POST", userManagementIntegration);
 
-        // Create the cluster
-        const cluster = new docdb.DatabaseCluster(this, "DocumentDBCluster", {
-            masterUser: {
-                username: "docdbmaster",
-                password: cdk.SecretValue.unsafePlainText("Rakesh12345!"),
-            },
-            instanceType: ec2.InstanceType.of(
-                ec2.InstanceClass.T3,
-                ec2.InstanceSize.MEDIUM,
-            ),
-            vpc,
-            securityGroup,
-            instances: 1,
-            vpcSubnets: {
-                subnets: [
-                    ec2.Subnet.fromSubnetId(this, "Subnet1", "subnet-0e268fcf8f293622f"),
-                    ec2.Subnet.fromSubnetId(this, "Subnet2", "subnet-0932d1b3932a96c24"),
-                ],
-            },
-        });
-        return { cluster, securityGroup, vpc };
-    }
+    return api;
+  }
+
+  private createDynamoDB() {
+    const urls_table = new dynamoDB.Table(this, "shortenedUrlsTable", {
+      partitionKey: { name: "PK", type: dynamoDB.AttributeType.STRING },
+      sortKey: { name: "SK", type: dynamoDB.AttributeType.STRING },
+      tableName: "shortenedUrlsTable",
+      billingMode: dynamoDB.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    urls_table.addGlobalSecondaryIndex({
+      indexName: "emailIndex",
+      partitionKey: { name: "email", type: dynamoDB.AttributeType.STRING },
+      projectionType: dynamoDB.ProjectionType.ALL,
+    });
+    return urls_table;
+  }
 }
